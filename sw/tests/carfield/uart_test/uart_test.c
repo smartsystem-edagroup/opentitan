@@ -1,0 +1,189 @@
+// Copyright (c) 2022 ETH Zurich and University of Bologna
+// Copyright and related rights are licensed under the Solderpad Hardware
+// License, Version 0.51 (the "License"); you may not use this file except in
+// compliance with the License.  You may obtain a copy of the License at
+// http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
+// or agreed to in writing, software, hardware and materials distributed under
+// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+//
+//
+
+//#include "utils.h"
+#include <stdbool.h>
+#include "mbox.h"
+
+#include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
+
+//#include "sw/device/lib/testing/test_framework/ottf_main.h"
+//#include "sw/device/lib/testing/test_framework/check.h"
+//#include "sw/device/lib/dif/dif_uart.h"
+
+#include "sw/device/silicon_creator/rom/uart.h"
+#include "sw/device/silicon_creator/rom/string_lib.h"
+
+//import from AES test
+// #include "sw/device/lib/arch/device.h"
+// #include "sw/device/lib/base/mmio.h"
+// #include "sw/device/lib/base/bitfield.h"
+// #include "sw/device/lib/base/memory.h"
+
+//generated with regtool.py
+// #include "aes_regs.h"
+
+
+
+#define PLIC_PRIO_BASE    0xC8000000u
+#define PLIC_ENABLE_BASE  0xC8002000u
+#define PLIC_CLAIM_COMPLETE ((volatile uint32_t *)0xC8200004)
+
+#define CLUSTER_SPM_BASE_ADDR 0x50000000
+#define CLUSTER_SPM_END_ADDR (CLUSTER_SPM_BASE_ADDR + 0x20000)
+
+
+#define IDMA_SRC_ADDR_OFFSET         0x000000d8
+#define IDMA_DST_ADDR_OFFSET         0x000000d0
+#define IDMA_LENGTH_OFFSET           0x000000e0
+#define IDMA_NEXT_ID_OFFSET          0x00000044
+#define IDMA_DONE_ID_OFFSET          0x00000084
+#define IDMA_REPS_2                  0x000000f8
+#define IDMA_REPS_3                  0x00000110
+#define IDMA_CONF                    0x00000000
+#define EOC                          0xc11c0018
+
+#define L2_BASE          0x78000000
+
+#define IDMA_BASE      0xfef00000
+#define TCDM_BASE      0xfff00000
+#define PLIC_MAX_SOURCES  160
+
+
+//iDMA utility functions
+
+void wait_for_idma_eot(int next_id){
+    volatile uint32_t *ptr;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_DONE_ID_OFFSET) ;
+    while(*ptr!=next_id)
+      asm volatile("nop");
+}
+
+int issue_idma_transaction(uint32_t src_addr, uint32_t dst_addr, uint32_t num_bytes){
+    volatile uint32_t * ptr;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_SRC_ADDR_OFFSET);
+    *ptr = src_addr;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_DST_ADDR_OFFSET);
+    *ptr = dst_addr;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_LENGTH_OFFSET);
+    *ptr = num_bytes;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_CONF);
+    *ptr = 0x3<<10;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_REPS_2);
+    *ptr = 0x00000001;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_NEXT_ID_OFFSET);
+
+
+
+    return *ptr;
+}
+
+
+
+static inline void irq_disable(void) {
+  asm volatile ("csrc mstatus, %0" :: "r"(0x8)); // clear MIE bit (bit 3)
+}
+
+static inline void irq_enable(void) {
+  asm volatile ("csrs mstatus, %0" :: "r"(0x8)); // set MIE bit
+}
+
+static inline void plic_drain(void) {
+  while (1) {
+    uint32_t iid = *PLIC_CLAIM_COMPLETE;
+    if (iid == 0) break;
+    *PLIC_CLAIM_COMPLETE = iid;
+  }
+}
+
+static void plic_enable_all(void) {
+  // 1) Priorità: ID 0 è riservato, parto da 1
+  for (uint32_t id = 1; id < PLIC_MAX_SOURCES; ++id) {
+    volatile uint32_t *prio = (volatile uint32_t *)(PLIC_PRIO_BASE + 4u * id);
+    *prio = 1;
+  }
+
+  // 2) Enable bitmap: 32 sorgenti per word
+  for (uint32_t w = 0; w < (PLIC_MAX_SOURCES + 31u) / 32u; ++w) {
+    volatile uint32_t *en = (volatile uint32_t *)(PLIC_ENABLE_BASE + 4u * w);
+    *en = 0xFFFFFFFFu;
+  }
+}
+
+int main(int argc, char **argv) {
+
+  astral_uart_init(50000000, 115200);
+  printf("OpenTitan🐯: PLIC set UP...\r\n");
+
+  int volatile * plic_prio, * plic_en;
+  int volatile * p_reg;
+  uint32_t volatile a = 0;
+  uint32_t volatile b = 0;
+  
+ 
+  unsigned val = 0xe0000001;        
+  asm volatile("csrw mtvec, %0\n" : : "r"(val)); // move irq vector to SRAM base address
+   
+  unsigned val_1 = 0x00001808;      // Set global interrupt enable in ibex regs
+  unsigned val_2 = 0x00000800;      // Set external interrupts
+
+  asm volatile("csrw  mstatus, %0\n" : : "r"(val_1)); 
+  asm volatile("csrw  mie, %0\n"     : : "r"(val_2));
+
+  plic_prio  = (int *) 0xC800027C;  // Priority reg
+  plic_en    = (int *) 0xC8002010;  // Enable reg
+
+  *plic_prio  = 1;                   // Set mbox interrupt priority to 1
+  *plic_en    = 0x80000000;          // Enable interrupt
+
+  printf("Printing values: L2 @%x - TCDM @%x \r\n", (uint32_t *)L2_BASE, ((uint32_t *)TCDM_BASE));
+
+  printf("OpenTitan: Going wfi...\r\n");
+  asm volatile("fence rw,rw" ::: "memory");
+  asm volatile("wfi" ::: "memory");
+  asm volatile("fence rw,rw" ::: "memory");
+
+  return 0;
+
+  
+}
+
+
+void external_irq_handler(void) {
+
+
+  uint32_t iid = *PLIC_CLAIM_COMPLETE;
+  if (iid == 0) {
+    // mini_printf("OpenTitan🐯: spurious external IRQ (claim=0)\r\n");
+    return;
+  }
+
+  printf("OpenTitan🐯: external IRQ (claim=%d)\r\n", iid);
+  if(iid == 159){
+    
+      mb_write(0x1, MBOX_CAR_INT_RCV_CLR(1));  
+      mb_write(0x1, MBOX_CAR_INT_SND_CLR(1));
+
+      mb_write(0x1, MBOX_CAR_INT_RCV_CLR(7)); 
+      mb_write(0x1, MBOX_CAR_INT_SND_CLR(7));
+
+      
+
+
+  }
+  
+   *PLIC_CLAIM_COMPLETE = iid;
+
+  
+   return;
+}
+

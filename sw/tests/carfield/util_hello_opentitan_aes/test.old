@@ -1,0 +1,865 @@
+// Copyright lowRISC contributors.
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+
+#include <stdint.h>
+
+#include "hw/top_earlgrey/sw/autogen/top_earlgrey.h"
+
+#include "sw/device/lib/testing/test_framework/ottf_main.h"
+#include "sw/device/lib/testing/test_framework/check.h"
+#include "sw/device/lib/dif/dif_uart.h"
+
+#include "sw/device/silicon_creator/rom/uart.h"
+#include "sw/device/silicon_creator/rom/string_lib.h"
+
+//import from AES test
+#include "sw/device/lib/arch/device.h"
+#include "sw/device/lib/base/mmio.h"
+#include "sw/device/lib/base/bitfield.h"
+#include "sw/device/lib/base/memory.h"
+
+//generated with regtool.py
+#include "aes_regs.h"
+
+#include <stdbool.h>
+#include "mbox.h"
+
+
+#define PLIC_PRIO_BASE    0xC8000000u
+#define PLIC_ENABLE_BASE  0xC8002000u
+#define PLIC_CLAIM_COMPLETE ((volatile uint32_t *)0xC8200004)
+
+#define CLUSTER_SPM_BASE_ADDR 0x50000000
+#define CLUSTER_SPM_END_ADDR (CLUSTER_SPM_BASE_ADDR + 0x20000)
+
+
+// #define IDMA_SRC_ADDR_OFFSET         0x000000d8
+// #define IDMA_DST_ADDR_OFFSET         0x000000d0
+// #define IDMA_LENGTH_OFFSET           0x000000e0
+// #define IDMA_NEXT_ID_OFFSET          0x00000044
+// #define IDMA_DONE_ID_OFFSET          0x00000084
+// #define IDMA_REPS_2                  0x000000f8
+// #define IDMA_REPS_3                  0x00000110
+// #define IDMA_CONF                    0x00000000
+// #define EOC                          0xc11c0018
+
+
+//Cluster EU management
+#define IDMA_EVENT                            0x0
+
+#define ARCHI_CLUSTER_PERIPHERALS_GLOBAL_ADDR 0x50200000
+#define ARCHI_EU_OFFSET                       0x00000800
+#define EU_SW_EVENTS_AREA_BASE                0x0600
+#define EU_CORE_TRIGG_SW_EVENT                0x00
+
+
+
+#define CLUSTER_TARGET_EVENT(event)           (event << 2)
+#define CLUSTER_TARGET_CORE                   0x0
+#define CLUSTER_TARGET_CORE_MASK              (1 << CLUSTER_TARGET_CORE)
+
+
+
+/* iDMA 32-3D Register Map */
+
+// Registro di Configurazione Generale
+#define IDMA_CONF                0x000  // Configurazione DMA (Protocolli, Burst, ND)
+
+// Registri di Stato (0-15) - Offset 0x4 a 0x40
+#define IDMA_STATUS_BASE         0x004
+#define IDMA_STATUS(n)           (IDMA_STATUS_BASE + ((n) 0x4)) // n: 0-15
+
+// Lancio Trasferimento / Next ID (0-15) - Offset 0x44 a 0x80
+#define IDMA_NEXT_ID_BASE        0x044
+#define IDMA_NEXT_ID(n)          (IDMA_NEXT_ID_BASE + ((n) * 0x4)) // n: 0-15
+
+// ID Transazioni Completate (0-15) - Offset 0x84 a 0xC0
+#define IDMA_DONE_ID_BASE        0x084
+#define IDMA_DONE_ID(n)          (IDMA_DONE_ID_BASE + ((n) * 0x4)) // n: 0-15
+
+// Parametri Indirizzamento e Lunghezza (1D)
+#define IDMA_DST_ADDR_LOW        0x0D0  // Indirizzo Destinazione (Base)
+#define IDMA_SRC_ADDR_LOW        0x0D8  // Indirizzo Sorgente (Base)
+#define IDMA_LENGTH_LOW          0x0E0  // Lunghezza trasferimento 1D (Byte)
+
+// Parametri Dimensione 2 (2D)
+#define IDMA_DST_STRIDE_2_LOW    0x0E8  // Stride Destinazione Dimensione 2
+#define IDMA_SRC_STRIDE_2_LOW    0x0F0  // Stride Sorgente Dimensione 2
+#define IDMA_REPS_2_LOW          0x0F8  // Ripetizioni Dimensione 2
+
+// Parametri Dimensione 3 (3D)
+#define IDMA_DST_STRIDE_3_LOW    0x100  // Stride Destinazione Dimensione 3
+#define IDMA_SRC_STRIDE_3_LOW    0x108  // Stride Sorgente Dimensione 3
+#define IDMA_REPS_3_LOW          0x110  // Ripetizioni Dimensione 3
+
+/* Maschere Bit Utili per IDMA_CONF */
+#define IDMA_CONF_ENABLE_ND_MASK (0x1 << 10)
+#define IDMA_CONF_DECOUPLE_RW    (1 << 1)
+#define IDMA_CONF_DECOUPLE_AW    (1 << 0)
+
+typedef struct memory_transfer_operation {
+  void *src;      
+  void *dst;      
+  uint32_t size;  
+  uint32_t src_stride;
+  uint32_t dst_stride;
+  uint32_t repetitions;  
+  uint32_t size_1d;
+} memory_transfer_operation_t;
+
+
+#define L2_BASE          0x78000000
+#define L3_BASE          0x80000000
+
+
+#define IDMA_BASE      0xfef00000
+#define TCDM_BASE      0xfff00000
+#define PLIC_MAX_SOURCES  160
+
+/**
+ * Trasferimento DMA 2D
+ * @param src_addr    Indirizzo sorgente (L2, TCDM, ecc.)
+ * @param dst_addr    Indirizzo destinazione (L3, SPM, ecc.)
+ * @param line_len    Numero di BYTE da copiare per ogni riga
+ * @param src_stride  Salto in BYTE tra l'inizio di una riga sorgente e la successiva
+ * @param dst_stride  Salto in BYTE tra l'inizio di una riga destinazione e la successiva
+ * @param num_lines   Numero totale di righe (reps)
+ * @return            ID della transazione per il monitoraggio
+ */
+int issue_idma_2d_transfer(uint32_t src_addr, uint32_t dst_addr, 
+                           uint32_t line_len, uint32_t src_stride, 
+                           uint32_t dst_stride, uint32_t num_lines) {
+    
+    // 1. Configurazione globale (Registro CONF)
+    // Bit 11:10 = 01 (Attiva modalità 2D)
+    // Bit 9:7   = 011 (Burst destinazione 8 word - opzionale ma consigliato)
+    // Bit 6:4   = 011 (Burst sorgente 8 word)
+    // Bit 1     = 1   (Decouple RW per massimizzare il throughput)
+    uint32_t conf_val = (1 << 10) | (3 << 7) | (3 << 4) | (1 << 1);
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_CONF) = conf_val;
+
+    // 2. Impostazione Indirizzi Base
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_SRC_ADDR_LOW) = src_addr;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_DST_ADDR_LOW) = dst_addr;
+
+    // 3. Impostazione Lunghezza della singola riga
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_LENGTH_LOW) = line_len;
+
+    // 4. Impostazione Geometria 2D (Stride e Ripetizioni)
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_SRC_STRIDE_2_LOW) = src_stride;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_DST_STRIDE_2_LOW) = dst_stride;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_REPS_2_LOW)      = num_lines;
+
+    // 5. Memory Barrier (opzionale ma buona pratica)
+    // Assicura che tutte le scritture ai registri siano completate prima del lancio
+    asm volatile("fence ow, ow" ::: "memory");
+
+    // 6. LANCIO: Lettura del Next ID
+    // Questa operazione fa lo "snapshot" dei registri sopra e avvia il motore
+    int transaction_id = *(volatile uint32_t *)(IDMA_BASE + IDMA_NEXT_ID_BASE);
+
+    return transaction_id;
+}
+
+//Cluster EU utility functions
+static inline uint32_t eu_evt_trig_cluster_addr(int event){
+  return ARCHI_CLUSTER_PERIPHERALS_GLOBAL_ADDR + ARCHI_EU_OFFSET + EU_SW_EVENTS_AREA_BASE + EU_CORE_TRIGG_SW_EVENT + (event << 2);
+}
+
+void wait_for_idma_eot(int next_id){
+    volatile uint32_t *ptr;
+    ptr = (uint32_t *) (IDMA_BASE + IDMA_DONE_ID_BASE) ;
+    while(*ptr!=next_id)
+      asm volatile("nop");
+}
+
+static inline uint32_t idma_issue_1d(uint32_t src, uint32_t dst, uint32_t len)
+{
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_SRC_ADDR_LOW) = src;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_DST_ADDR_LOW) = dst;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_LENGTH_LOW)   = len;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_CONF)         = (0x3u << 10);
+    //*(volatile uint32_t *)(IDMA_BASE + IDMA_CONF)         = 0xE;
+    *(volatile uint32_t *)(IDMA_BASE + IDMA_REPS_2_LOW)   = 1;
+    //*(volatile uint32_t *)(IDMA_BASE + IDMA_REPS_2_LOW)   = 0;
+
+    return     *(volatile uint32_t *)(IDMA_BASE + IDMA_NEXT_ID_BASE);
+}
+
+
+void issue_idma_2d_emulated_ext_strided(uint32_t src, uint32_t dst, uint32_t len, uint32_t d_stride, uint32_t reps) {
+    int id;
+    uint32_t id_to_wait;
+    for (uint32_t i = 0; i < reps; i++) {
+        id = idma_issue_1d(src + len * i,dst + (i * d_stride),len); 
+        if(i > 0){
+          wait_for_idma_eot(id_to_wait);
+        }
+
+        id_to_wait = id;
+
+    }
+    wait_for_idma_eot(id_to_wait);
+}
+
+
+void issue_idma_to_tcdm_transaction(uint32_t src, uint32_t dst, uint32_t len){
+  uint32_t id;
+  uint32_t id_to_wait;
+
+  printf("---DMA Helper function---\r\n");
+  printf("src = %x\r\n",src);
+  printf("dst = %x\r\n",dst);
+  printf("len = %d\r\n",len);
+
+  for(uint32_t i = 0; i < len; i++){
+    //printf("Round %d -> src = %x, dst = %x\r\n",i,src + i*4,dst + i*4);
+    id = idma_issue_1d((src + i*4), (dst + i*4), 4);
+    // if(i > 0){
+    //   wait_for_idma_eot(id_to_wait);
+    // }
+    // id_to_wait = id;
+    wait_for_idma_eot(id);
+
+  }
+  //wait_for_idma_eot(id_to_wait);
+
+}
+
+
+
+static inline void irq_disable(void) {
+  asm volatile ("csrc mstatus, %0" :: "r"(0x8)); // clear MIE bit (bit 3)
+}
+
+static inline void irq_enable(void) {
+  asm volatile ("csrs mstatus, %0" :: "r"(0x8)); // set MIE bit
+}
+
+static inline void plic_drain(void) {
+  while (1) {
+    uint32_t iid = *PLIC_CLAIM_COMPLETE;
+    if (iid == 0) break;
+    *PLIC_CLAIM_COMPLETE = iid;
+  }
+}
+
+static void plic_enable_all(void) {
+  // 1) Priorità: ID 0 è riservato, parto da 1
+  for (uint32_t id = 1; id < PLIC_MAX_SOURCES; ++id) {
+    volatile uint32_t *prio = (volatile uint32_t *)(PLIC_PRIO_BASE + 4u * id);
+    *prio = 1;
+  }
+
+  // 2) Enable bitmap: 32 sorgenti per word
+  for (uint32_t w = 0; w < (PLIC_MAX_SOURCES + 31u) / 32u; ++w) {
+    volatile uint32_t *en = (volatile uint32_t *)(PLIC_ENABLE_BASE + 4u * w);
+    *en = 0xFFFFFFFFu;
+  }
+}
+
+static int8_t weight_matrix[384] = {
+    -26,  -114, 60,   -7,  -54, -12,  23,  -76, 51,   -22,  -108, 82,   74,   -29,  2,    -127, -36, -57,  -26,  86,   -41,  -25, 21,   -41, 107,  1,
+    -108, -71,  107,  90,  41,  79,   29,  63,  32,   -107, -40,  -70,  91,   -114, -91,  59,   75,  124,  -80,  126,  59,   61,  61,   -78, 115,  2,
+    6,    38,   -40,  113, 46,  -21,  -65, 100, -108, -111, -69,  121,  61,   -74,  120,  -78,  -56, 3,    -115, -120, -39,  -45, 59,   124, -94,  35,
+    3,    5,    -76,  -37, 70,  -121, 77,  -79, -127, -75,  1,    -18,  43,   46,   -48,  -25,  125, -23,  -125, 62,   -85,  61,  -34,  71,  123,  -89,
+    -75,  17,   33,   99,  -81, 77,   120, 84,  92,   89,   73,   -115, -114, 86,   61,   79,   108, -76,  88,   -5,   28,   -64, -120, 107, -47,  -105,
+    123,  108,  -114, -40, -41, 7,    -18, 25,  59,   -88,  -84,  -58,  0,    87,   -66,  -48,  34,  -124, 121,  6,    -117, -81, 10,   7,   -96,  105,
+    -88,  72,   33,   118, 114, 34,   -6,  102, -101, -57,  -96,  22,   -67,  -30,  85,   64,   46,  -128, 118,  -26,  87,   43,  90,   98,  77,   -124,
+    126,  -102, -92,  -25, -94, -28,  2,   89,  13,   8,    78,   -87,  50,   102,  124,  93,   102, 42,   -114, -5,   -66,  112, -33,  100, 108,  -100,
+    -39,  76,   -33,  -77, 3,   22,   14,  -93, -116, 58,   -101, -84,  116,  -101, -45,  -54,  31,  114,  -63,  -67,  5,    -21, -99,  -1,  -58,  -43,
+    41,   56,   -101, -85, 61,  121,  118, 102, 0,    61,   76,   -26,  26,   36,   -37,  61,   -8,  -8,   104,  69,   8,    96,  88,   96,  -102, -13,
+    -126, 71,   -67,  -78, 105, 78,   31,  104, -67,  -77,  -90,  -16,  43,   -70,  -33,  51,   112, -117, 1,    -28,  23,   -11, 87,   -16, 57,   125,
+    2,    -16,  55,   -16, 91,  100,  0,   1,   89,   31,   -48,  -127, -75,  95,   18,   -76,  31,  118,  58,   1,    -42,  96,  -3,   43,  69,   -61,
+    54,   -6,   -91,  -13, 85,  111,  72,  -59, 74,   16,   -105, -31,  10,   15,   -5,   79,   55,  126,  -60,  69,   126,  -32, 58,   -36, -126, 58,
+    -39,  18,   70,   32,  -90, 0,    19,  35,  66,   19,   -77,  39,   -47,  -118, 123,  18,   126, -33,  104,  -1,   -25,  91,  56,   22,  -87,  123,
+    -17,  -69,  0,    11,  88,  30,   -30, 15,  120,  -16,  -81,  68,   49,   93,   -122, -39,  115, -127, 125,  -92};
+
+
+//### AES CTR ###
+
+static const uint32_t AesKey[8] = {
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
+};
+
+static const uint32_t AesIv[4] = {
+    0x00000000, 0x00000000,
+    0x00000000, 0x00000000
+};
+
+//AES utils
+
+uint32_t _aes_get_keyreg(uint32_t idx){
+    uint32_t reg_offset[8*2] = {
+        AES_KEY_SHARE0_0_REG_OFFSET,
+        AES_KEY_SHARE0_1_REG_OFFSET,
+        AES_KEY_SHARE0_2_REG_OFFSET,
+        AES_KEY_SHARE0_3_REG_OFFSET,
+        AES_KEY_SHARE0_4_REG_OFFSET,
+        AES_KEY_SHARE0_5_REG_OFFSET,
+        AES_KEY_SHARE0_6_REG_OFFSET,
+        AES_KEY_SHARE0_7_REG_OFFSET,
+        AES_KEY_SHARE1_0_REG_OFFSET,
+        AES_KEY_SHARE1_1_REG_OFFSET,
+        AES_KEY_SHARE1_2_REG_OFFSET,
+        AES_KEY_SHARE1_3_REG_OFFSET,
+        AES_KEY_SHARE1_4_REG_OFFSET,
+        AES_KEY_SHARE1_5_REG_OFFSET,
+        AES_KEY_SHARE1_6_REG_OFFSET,
+        AES_KEY_SHARE1_7_REG_OFFSET
+    };
+    return reg_offset[idx];
+}
+
+uint32_t _aes_get_ivreg(uint32_t idx){
+    uint32_t reg_offset[4] = {
+        AES_IV_0_REG_OFFSET,
+        AES_IV_1_REG_OFFSET,
+        AES_IV_2_REG_OFFSET,
+        AES_IV_3_REG_OFFSET
+    };
+    return reg_offset[idx];
+}
+
+uint32_t _aes_get_datainreg(uint32_t idx){
+    uint32_t reg_offset[4] = {
+        AES_DATA_IN_0_REG_OFFSET,
+        AES_DATA_IN_1_REG_OFFSET,
+        AES_DATA_IN_2_REG_OFFSET,
+        AES_DATA_IN_3_REG_OFFSET
+    };
+    return reg_offset[idx];
+}
+
+void utils_entropy_init(void) {
+
+  int volatile * edn_enable, * csrng_enable, * entropy_src_enable;
+
+  entropy_src_enable = (int *) 0xc1160024;
+  *entropy_src_enable = 0x00909099;
+
+  entropy_src_enable = (int *) 0xc1160020;
+  *entropy_src_enable = 0x00000006;
+
+  csrng_enable = (int *) 0xc1150014;
+  *csrng_enable = 0x00000666;
+
+  edn_enable = (int *) 0xc1170014;
+  *edn_enable = 0x00009966;
+
+}
+
+//iDMA utility functions
+
+// int issue_idma_transaction(uint32_t src_addr, uint32_t dst_addr, uint32_t num_bytes){
+//     volatile uint32_t * ptr;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_SRC_ADDR_OFFSET);
+//     *ptr = src_addr;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_DST_ADDR_OFFSET);
+//     *ptr = dst_addr;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_LENGTH_OFFSET);
+//     *ptr = num_bytes;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_CONF);
+//     *ptr = 0x3<<10;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_REPS_2);
+//     *ptr = 0x00000001;
+//     ptr = (uint32_t *) (IDMA_BASE + IDMA_NEXT_ID_OFFSET);
+//     return *ptr;
+// }
+
+void mem_init(uint32_t base, uint32_t size, bool mod) {
+    int* ptr = (int*) base;
+    size_t num_words = size / sizeof(int);
+    for (size_t i = 0; i < num_words; ++i) {
+        ptr[i] = mod ? i : 0;
+    }
+}
+
+bool compare_mem(uint32_t b1, uint32_t b2, uint32_t size) {
+  uint32_t* ptr1 = (uint32_t*) b1;
+  uint32_t* ptr2 = (uint32_t*) b2;
+  int err=0;
+  for (uint32_t i = 0; i < size/4; ++i) {
+    if(ptr1[i] != ptr2[i]){
+      err++;
+    }
+  }
+  return err;
+}
+
+
+
+//Utility functions
+
+void printf_mem(uint32_t b1, uint32_t size) {
+  uint32_t* ptr1 = (uint32_t*) b1;
+  for (uint32_t i = 0; i < size/4; ++i) {
+    printf("%d - 0x%x: %x\r\n", i, &(ptr1[i]), ptr1[i]);
+   }
+}
+
+bool addr_test(uint32_t b1, uint32_t size) {
+  int next_id;
+  printf(" --- init memory ---\r\n");
+  mem_init(b1, size, 1);
+  printf(" --- print memory content ---\r\n");
+  printf_mem(b1, size);
+  return 0;
+}
+
+
+/*
+* iDMA transfer function (AES CTR algorithm)
+*   16-byte DMA transfer with support for AES encryption and decryption
+*   - flag:
+*           0: from plaintext to ciphertext
+*           1: from ciphertext to plaintext
+*/
+
+void aes_init(uint32_t* aes_iv) {
+
+  mmio_region_t aes;
+  uint32_t reg;
+
+  uint32_t* tcdm = (uint32_t*) TCDM_BASE;
+
+  //printf_init();
+  utils_entropy_init();
+
+  int next = 0;
+
+  printf("[OpenTitan🐯] AES Setup START\r\n");
+
+  aes = mmio_region_from_addr(TOP_EARLGREY_AES_BASE_ADDR);
+
+  // Reset the IP
+  while(!mmio_region_get_bit32(aes, AES_STATUS_REG_OFFSET, AES_STATUS_IDLE_BIT)); //ATTENDE CHE L'ACCELERATORE AES SIA IDLE
+  reg = bitfield_bit32_write(0, \
+    AES_CTRL_SHADOWED_MANUAL_OPERATION_BIT, true);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+  reg = bitfield_bit32_write(0, \
+    AES_TRIGGER_KEY_IV_DATA_IN_CLEAR_BIT, true);
+  reg = bitfield_bit32_write(reg, \
+    AES_TRIGGER_DATA_OUT_CLEAR_BIT, true);
+  mmio_region_write32(aes, \
+    AES_TRIGGER_REG_OFFSET, reg);
+  while (!mmio_region_get_bit32(aes, \
+    AES_STATUS_REG_OFFSET, AES_STATUS_IDLE_BIT));
+  reg = bitfield_field32_write(0, \
+    AES_CTRL_SHADOWED_OPERATION_FIELD, \
+    AES_CTRL_SHADOWED_OPERATION_MASK);
+  reg = bitfield_field32_write(reg, \
+    AES_CTRL_SHADOWED_MODE_FIELD, \
+    AES_CTRL_SHADOWED_MODE_VALUE_AES_NONE);
+  reg = bitfield_field32_write(reg, \
+    AES_CTRL_SHADOWED_KEY_LEN_FIELD, \
+    AES_CTRL_SHADOWED_KEY_LEN_MASK);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+
+    // Initialize AES IP configurations
+  while(!mmio_region_get_bit32(aes, AES_STATUS_REG_OFFSET, AES_STATUS_IDLE_BIT));
+  reg = bitfield_field32_write(0, \
+      AES_CTRL_SHADOWED_OPERATION_FIELD, \
+      AES_CTRL_SHADOWED_OPERATION_VALUE_AES_ENC);
+  reg = bitfield_field32_write(reg, \
+    AES_CTRL_SHADOWED_MODE_FIELD, \
+    AES_CTRL_SHADOWED_MODE_VALUE_AES_CTR); //CBC al posto di CTR
+  reg = bitfield_field32_write(reg, \
+    AES_CTRL_SHADOWED_KEY_LEN_FIELD, \
+    AES_CTRL_SHADOWED_KEY_LEN_VALUE_AES_256);
+  reg = bitfield_field32_write(reg, \
+    AES_CTRL_SHADOWED_PRNG_RESEED_RATE_FIELD, \
+    AES_CTRL_SHADOWED_PRNG_RESEED_RATE_VALUE_PER_64);
+  reg = bitfield_bit32_write(reg, \
+    AES_CTRL_SHADOWED_MANUAL_OPERATION_BIT, false);
+  reg = bitfield_bit32_write(reg, \
+    AES_CTRL_SHADOWED_SIDELOAD_BIT, false);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+  mmio_region_write32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET, reg);
+
+  // Initialize AES IP auxiliary configurations
+  reg = bitfield_bit32_write(0, \
+    AES_CTRL_AUX_SHADOWED_KEY_TOUCH_FORCES_RESEED_BIT, false);
+  reg = bitfield_bit32_write(reg, \
+    AES_CTRL_AUX_SHADOWED_FORCE_MASKS_BIT, false);
+  mmio_region_write32(aes, \
+    AES_CTRL_AUX_SHADOWED_REG_OFFSET, reg);
+  mmio_region_write32(aes, \
+    AES_CTRL_AUX_SHADOWED_REG_OFFSET, reg);
+  mmio_region_write32(aes, \
+    AES_CTRL_AUX_REGWEN_REG_OFFSET, true);
+
+
+  // Initialize key shares correctly
+  for (size_t i = 0; i < 8; i++) {
+    mmio_region_write32(aes,
+        _aes_get_keyreg(i),
+        AesKey[i]);          // SHARE0 = FF
+    mmio_region_write32(aes,
+        _aes_get_keyreg(i + 8),
+        0x00000000);         // SHARE1 = 0
+  }
+
+  reg = mmio_region_read32(aes, \
+    AES_CTRL_SHADOWED_REG_OFFSET);
+  reg = bitfield_field32_read(reg, AES_CTRL_SHADOWED_MODE_FIELD);
+  if (reg != AES_CTRL_SHADOWED_MODE_VALUE_AES_ECB) {
+      while(!mmio_region_get_bit32(aes, \
+        AES_STATUS_REG_OFFSET, AES_STATUS_IDLE_BIT));
+      for (size_t i=0; i<4; i++) {
+          mmio_region_write32(aes, \
+            _aes_get_ivreg(i), \
+            aes_iv[i]);         //IV Parametro della funzione
+      }
+  }
+
+
+}
+
+uint32_t from_int8(const int8_t *p)
+{
+    return ((uint32_t)(uint8_t)p[0])       |
+           ((uint32_t)(uint8_t)p[1] << 8)  |
+           ((uint32_t)(uint8_t)p[2] << 16) |
+           ((uint32_t)(uint8_t)p[3] << 24);
+}
+
+
+int main(int argc, char **argv) {
+
+  //TODO: import astral_uart_init in opentitan/common 
+  //WARNING: rom/silicon_creator/uart.h has been modified to support astral architecture
+
+  astral_uart_init(50000000, 115200);
+
+  //-----------PLIC-------------------------
+  printf("OpenTitan🐯: PLIC set UP...\r\n");
+
+  int volatile * plic_prio, * plic_en;
+  int volatile * p_reg;
+  uint32_t volatile a = 0;
+  uint32_t volatile b = 0;
+  
+ 
+  unsigned val = 0xe0000001;        
+  asm volatile("csrw mtvec, %0\n" : : "r"(val)); // move irq vector to SRAM base address
+   
+  unsigned val_1 = 0x00001808;      // Set global interrupt enable in ibex regs
+  unsigned val_2 = 0x00000800;      // Set external interrupts
+
+  asm volatile("csrw  mstatus, %0\n" : : "r"(val_1)); 
+  asm volatile("csrw  mie, %0\n"     : : "r"(val_2));
+
+  plic_prio  = (int *) 0xC800027C;  // Priority reg
+  plic_en    = (int *) 0xC8002010;  // Enable reg
+
+  *plic_prio  = 1;                   // Set mbox interrupt priority to 1
+  *plic_en    = 0x80000000;          // Enable interrupt
+  //-----------PLIC-------------------------
+
+
+  mmio_region_t aes;
+  aes = mmio_region_from_addr(TOP_EARLGREY_AES_BASE_ADDR);
+  
+ uint32_t AesTestIv[4] = {
+    0x00000000, 0x00000000,
+    0x00000000, 0xCACACACA
+  };
+
+  //AES setup
+  aes_init(AesTestIv);
+
+ 
+
+  // //864 bytes == 216 4-bytes word
+  // uint32_t weight_matrix_encrypted[96];
+  // uint32_t weight_matrix_decrypted[96];
+  
+  // uint32_t* weight_cast = (uint32_t *) weight_matrix;
+  // int count_aes = 0;
+  // int count = 0;
+
+  // for (uint32_t i=0; i<384; i += 4) {
+  //     printf("PLAINTEXT[%d]: %X \r\n", i, from_int8(&weight_matrix[i]));
+  //     mmio_region_write32(aes, _aes_get_datainreg(count_aes), from_int8(&weight_matrix[i]));
+  //     count_aes++;
+
+  //     if(count_aes == 4){
+  //       while(!mmio_region_get_bit32(aes, AES_STATUS_REG_OFFSET, AES_STATUS_OUTPUT_VALID_BIT));
+  //       printf("[ENCRYPTION MODE] plaintext encrypted!\r\n");
+
+  //       for (size_t j = 0; j < 4; j++) {
+  //       weight_matrix_encrypted[j + count] = mmio_region_read32(aes, AES_DATA_OUT_0_REG_OFFSET + j*4);
+  //       printf("CIPHERTEXT[%d]: %X \r\n", j + count, weight_matrix_encrypted[j + count]);
+
+  //     }
+  //       count += 4;
+  //       count_aes = 0;
+  //     }
+
+  // }
+
+
+  // printf("ENCRYPTED MATRIX: \r\n");
+
+  // printf("static uint32_t weight_matrix[216] = { ");
+  // for (int i = 0; i < 96 ; i++){
+  //   printf("0x%X, ", weight_matrix_encrypted[i]);
+  //   if((i % 8) == 0)
+  //     printf("\r\n");
+  // }
+  // printf("\r\n};\r\n");
+
+
+  // printf("---------------\r\n");
+  // //AES setup
+  // aes_init(AesTestIv);
+  // count_aes = 0;
+  // count = 0;
+  
+
+  // for (uint32_t i=0; i<96; i ++) {
+  //     printf("CIPHERTEXT[%d]: %X \r\n", i, weight_matrix_encrypted[i]);
+  //     mmio_region_write32(aes, _aes_get_datainreg(count_aes), weight_matrix_encrypted[i]);
+  //     count_aes++;
+
+  //     if(count_aes == 4){
+  //       while(!mmio_region_get_bit32(aes, AES_STATUS_REG_OFFSET, AES_STATUS_OUTPUT_VALID_BIT));
+  //       printf("[DECRYPTION MODE] ciphertext decrypted!\r\n");
+
+  //       for (size_t j = 0; j < 4; j++) {
+  //       weight_matrix_decrypted[j + count] = mmio_region_read32(aes, AES_DATA_OUT_0_REG_OFFSET + j*4);
+  //       printf("PLAINTEXT[%d]: %X \r\n", j + count, weight_matrix_decrypted[j + count]);
+
+  //     }
+  //       count += 4;
+  //       count_aes = 0;
+  //     }
+
+  // }
+
+  // printf("DECRYPTED MATRIX: \r\n");
+
+  // printf("static uint32_t decrypted_weight_matrix[216] = { ");
+  // for (int i = 0; i < 96 ; i++){
+  //   printf("0x%X, ", weight_matrix_decrypted[i]);
+  //   if((i % 8) == 0)
+  //     printf("\r\n");
+  // }
+  // printf("\r\n};\r\n");
+
+
+  while(1){
+      // printf("OpenTitan🐯: Going wfi...\r\n");
+      asm volatile("fence rw,rw" ::: "memory");
+      asm volatile("wfi" ::: "memory");
+      asm volatile("fence rw,rw" ::: "memory");
+  }
+
+
+  return 0;
+}
+
+#define GEOMETRY_MASK 0x1
+#define TYPE_MASK 0x00000002
+#define OPERATION_MASK 0X4
+
+
+void debug_print_transfer(uint32_t letter0, uint32_t letter1);
+
+
+void external_irq_handler(void) {
+
+
+  uint32_t iid = *PLIC_CLAIM_COMPLETE;
+  if (iid == 0) {
+    return;
+  }
+
+  if(iid == 159){
+
+      memory_transfer_operation_t *cl_task;
+      int next;
+    
+      mb_write(0x1, MBOX_CAR_INT_RCV_CLR(1));  
+      mb_write(0x1, MBOX_CAR_INT_SND_CLR(1));
+
+      uint32_t letter0 = 0x0;       //struct addr
+      uint32_t letter1 = 0x0;       //type transfer
+
+      mailbox_read(1, &letter0, &letter1);
+
+      //debug_print_transfer(letter0,letter1);
+
+      cl_task = (memory_transfer_operation_t *) letter0;
+
+      if(cl_task->src < 0x50000000 ){
+        cl_task->src += CLUSTER_SPM_BASE_ADDR;
+      }else if (cl_task->dst < 0x50000000){
+        cl_task->dst += 0x50000000;
+      }
+
+      //cl_task->size => n. of 32-bit words
+
+      if ((letter1 & TYPE_MASK)){
+    
+        uint32_t AesTestIv[4] = {
+        0x00000000, 0x00000000,
+        0x00000000, 0xCACACACA
+        };
+
+        mmio_region_t aes;
+        aes = mmio_region_from_addr(TOP_EARLGREY_AES_BASE_ADDR);
+        aes_init(AesTestIv);
+
+        uint32_t* tcdm = (uint32_t *) TCDM_BASE;
+        uint32_t* cl_src = (uint32_t *) cl_task->src;
+
+        //-------------- IDMA TRANSFER FROM/TO TCDM ------------------------------
+        idma_issue_1d((uint32_t) cl_task->src,(uint32_t) tcdm, 4*(cl_task->size));
+        //-------------- IDMA TRANSFER FROM/TO TCDM ------------------------------
+        
+        uint32_t count_aes = 0;
+        uint32_t count = 0;
+        uint32_t cur ;
+
+        for (uint32_t i=0; i < cl_task->size; i++) {
+            mmio_region_write32(aes, _aes_get_datainreg(count_aes), tcdm[i*4]);
+            count_aes++;
+
+            if(count_aes == 4){
+              while(!mmio_region_get_bit32(aes, AES_STATUS_REG_OFFSET, AES_STATUS_OUTPUT_VALID_BIT));
+
+              for (size_t j = 0; j < 4; j++) {
+              tcdm[(j + count)*4] = mmio_region_read32(aes, AES_DATA_OUT_0_REG_OFFSET + j*4);
+              cur = tcdm[j + count];
+
+            }
+              count += 4;
+              count_aes = 0;
+            }
+
+        }
+
+
+        int volatile  * ptr;
+        int buff,b;
+        int err = 0;
+
+        ptr = (int *) (IDMA_BASE + IDMA_SRC_ADDR_LOW);
+        *ptr = TCDM_BASE;
+        ptr = (int *) (IDMA_BASE + IDMA_DST_ADDR_LOW);
+        *ptr = (int)cl_task->dst;
+        printf("cl_task->dst = %x\r\n",cl_task->dst);
+        ptr = (int *) (IDMA_BASE + IDMA_LENGTH_LOW);
+        *ptr = (int) cl_task->size * 4;
+        ptr = (int *) (IDMA_BASE + IDMA_CONF);
+        *ptr = 0x3<<10;
+        ptr = (int *) (IDMA_BASE + IDMA_REPS_2_LOW);
+        *ptr = 0x00000001;
+        ptr = (int *) (IDMA_BASE + IDMA_NEXT_ID_BASE);
+        buff = *ptr;
+
+
+
+        //issue_idma_to_tcdm_transaction((uint32_t) cl_src, (uint32_t) cl_task->dst, 4*(cl_task->size));
+        // idma_issue_1d((uint32_t) TCDM_BASE, (uint32_t) cl_task->dst, 4*(cl_task->size));
+      }
+      //else if((letter1 & TYPE_MASK) != 1){
+      else{
+        next = idma_issue_1d((uint32_t) cl_task->src, (uint32_t) cl_task->dst, (uint32_t) cl_task->size);
+        wait_for_idma_eot(next);
+      }
+
+        
+
+
+        
+      
+
+
+      // printf("letter0 : %x\r\n", letter0);
+      // printf("cl_task->src : %x\r\n", cl_task->src);
+      // printf("cl_task->dst : %x\r\n", cl_task->dst);
+      // printf("cl_task->size : %x\r\n", cl_task->size);
+      
+      
+      if(letter1 & GEOMETRY_MASK  != 0){
+        // printf("cl_task->src_stride : %d\r\n",cl_task->src_stride);
+        // printf("cl_task->dst_stride : %d\r\n",cl_task->dst_stride);
+        // printf("cl_task->repetitions : %d\r\n",cl_task->repetitions);
+        // printf("cl_task->size_1d :  %x\r\n",cl_task->size_1d);
+        issue_idma_2d_emulated_ext_strided((uint32_t) cl_task->src, 
+                                      (uint32_t) cl_task->dst, 
+                                      (uint32_t) cl_task->size_1d, 
+                                      (uint32_t) cl_task->dst_stride, 
+                                      (uint32_t) cl_task->repetitions);
+      }
+
+
+      //triggering cluster EU
+      uint32_t value = (uint32_t) 0x1;                                        //Cluster coreSet mask (0x1 = core0)
+      uint32_t* eu_addr = (uint32_t *) eu_evt_trig_cluster_addr(IDMA_EVENT);  //Computing eu doorbell address
+      
+      //ringing EU
+      *eu_addr = value;
+
+
+      // mailbox_enable(3);
+      // mb_write(0x1, MBOX_CAR_INT_SND_EN(3));
+      // mb_write(0x1, MBOX_CAR_INT_SND_SET(3));
+  
+  
+  
+    }
+    *PLIC_CLAIM_COMPLETE = iid;
+    return;
+}
+
+
+
+void debug_print_transfer(uint32_t letter0, uint32_t letter1) {
+    printf("\r\n--- [MBOX DEBUG INFO] ---\r\n");
+    
+    // Analisi di letter1 (Flags)
+    printf("Raw Letter1 (Flags): 0x%08x\r\n", letter1);
+    printf("  - Geometria:     %s\r\n", (letter1 & GEOMETRY_MASK)  ? "2D (Strided)" : "1D (Lineare)");
+    printf("  - Tipo Dati:     %s\r\n", (letter1 & TYPE_MASK)      ? "PESI (Weights)" : "ATTIVAZIONI (Activations)");
+    printf("  - Operazione:    %s\r\n", (letter1 & OPERATION_MASK) ? "DECIFRATURA" : "CIFRATURA");
+    
+    // Analisi di letter0 (Pointer alla struct)
+    memory_transfer_operation_t *task = (memory_transfer_operation_t *) letter0;
+    printf("Raw Letter0 (Addr):  0x%08x\r\n", letter0);
+    
+    if (task == NULL) {
+        printf("  [!] ATTENZIONE: Pointer alla struct NULL!\r\n");
+        return;
+    }
+
+    // Stampa i campi della struct
+    printf("Contenuto Struct:\r\n");
+    printf("  - Src Addr:      0x%08x\r\n", (uint32_t)task->src);
+    printf("  - Dst Addr:      0x%08x\r\n", (uint32_t)task->dst);
+    printf("  - Tot Size:      0x%x (%d bytes)\r\n", task->size, task->size);
+    
+    // Se è un trasferimento 2D, stampa i parametri extra
+    if (letter1 & GEOMETRY_MASK) {
+        printf("  - 2D Details:\r\n");
+        printf("    - Line Size:   0x%x (%d)\r\n", task->size_1d, task->size_1d);
+        printf("    - Reps:        %d\r\n", task->repetitions);
+        printf("    - Src Stride:  %d\r\n", task->src_stride);
+        printf("    - Dst Stride:  %d\r\n", task->dst_stride);
+    }
+    printf("-------------------------\r\n");
+}
+

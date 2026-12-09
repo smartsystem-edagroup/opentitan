@@ -1,0 +1,45 @@
+#ifndef MEMORY_TRANSFER_QUEUE_H
+#define MEMORY_TRANSFER_QUEUE_H
+
+#include <stdint.h>
+
+typedef struct memory_transfer_operation_altered {
+  void *src;
+  void *dst;
+  uint32_t size;
+  uint32_t src_stride;
+  uint32_t dst_stride;
+  uint32_t repetitions;
+  uint32_t size_1d;
+  uint32_t transfer_id;
+  uint32_t src_key;
+  uint32_t dst_key;
+} memory_transfer_operation_altered_t;
+
+/* Elemento della coda: il trasferimento vero e proprio, piu' un flag
+ * generico (es. tipo di operazione, stato, o qualunque metadato ti serva
+ * portare insieme al trasferimento). */
+typedef struct queue_element {
+  memory_transfer_operation_altered_t transfer;
+  uint32_t flag;
+} queue_element_t;
+
+#define MEMORY_TRANSFER_QUEUE_CAPACITY 6
+#define MEMORY_TRANSFER_QUEUE_SIZE (MEMORY_TRANSFER_QUEUE_CAPACITY + 1)
+
+typedef struct memory_transfer_queue {
+  volatile uint32_t head;
+  volatile uint32_t tail;
+  queue_element_t items[MEMORY_TRANSFER_QUEUE_SIZE];
+} memory_transfer_queue_t;
+
+void memory_transfer_queue_init(volatile memory_transfer_queue_t *q);
+int memory_transfer_queue_is_empty(volatile memory_transfer_queue_t *q);
+int memory_transfer_queue_is_full(volatile memory_transfer_queue_t *q);
+void memory_transfer_queue_push(volatile memory_transfer_queue_t *q,
+                                 const queue_element_t *item);
+int memory_transfer_queue_pop(volatile memory_transfer_queue_t *q,
+                               queue_element_t *out);
+void memory_transfer_queue_dump(volatile memory_transfer_queue_t *q);
+
+#endif // MEMORY_TRANSFER_QUEUE_H

@@ -1,0 +1,98 @@
+#include "transfer_queue.h"
+#include <stdio.h>
+
+static inline void mem_fence(void) {
+  asm volatile("fence rw,rw" ::: "memory");
+}
+
+static inline uint32_t queue_next_index(uint32_t idx) {
+  uint32_t next = idx + 1;
+  if (next >= MEMORY_TRANSFER_QUEUE_SIZE) {
+    next = 0;
+  }
+  return next;
+}
+
+void memory_transfer_queue_init(volatile memory_transfer_queue_t *q) {
+  q->head = 0;
+  q->tail = 0;
+  mem_fence();
+}
+
+int memory_transfer_queue_is_empty(volatile memory_transfer_queue_t *q) {
+  return q->head == q->tail;
+}
+
+int memory_transfer_queue_is_full(volatile memory_transfer_queue_t *q) {
+  return queue_next_index(q->tail) == q->head;
+}
+
+void memory_transfer_queue_push(volatile memory_transfer_queue_t *q,
+                                 const queue_element_t *item) {
+  while (memory_transfer_queue_is_full(q)) {
+    /* nessun corpo: puro polling */
+  }
+
+  uint32_t tail = q->tail;
+
+  q->items[tail] = *item;
+
+  mem_fence();
+
+  q->tail = queue_next_index(tail);
+
+  mem_fence();
+}
+
+int memory_transfer_queue_pop(volatile memory_transfer_queue_t *q,
+                               queue_element_t *out) {
+  if (memory_transfer_queue_is_empty(q)) {
+    return 0;
+  }
+
+  uint32_t head = q->head;
+
+  mem_fence();
+
+  *out = q->items[head];
+
+  mem_fence();
+
+  q->head = queue_next_index(head);
+
+  mem_fence();
+
+  return 1;
+}
+
+void memory_transfer_queue_dump(volatile memory_transfer_queue_t *q) {
+  uint32_t head = q->head;
+  uint32_t tail = q->tail;
+
+  uint32_t count = (tail >= head) ? (tail - head)
+                                   : (MEMORY_TRANSFER_QUEUE_SIZE - head + tail);
+
+  printf("=== memory_transfer_queue dump ===\r\n");
+  printf("head  : %u\r\n", head);
+  printf("tail  : %u\r\n", tail);
+  printf("empty : %d\r\n", memory_transfer_queue_is_empty(q));
+  printf("full  : %d\r\n", memory_transfer_queue_is_full(q));
+  printf("count : %u / %u\r\n", count, MEMORY_TRANSFER_QUEUE_CAPACITY);
+
+  if (count == 0) {
+    printf("(coda vuota)\r\n");
+  } else {
+    for (uint32_t i = 0, idx = head; i < count; i++, idx = queue_next_index(idx)) {
+      volatile queue_element_t *el = &q->items[idx];
+      volatile memory_transfer_operation_altered_t *item = &el->transfer;
+      printf("[slot %u] flag=0x%x transfer_id=0x%x src=0x%x dst=0x%x size=%u "
+             "size_1d=%u reps=%u src_stride=%u dst_stride=%u "
+             "src_key=0x%x dst_key=0x%x\r\n",
+             idx, el->flag, item->transfer_id, item->src, item->dst, item->size,
+             item->size_1d, item->repetitions, item->src_stride,
+             item->dst_stride, item->src_key, item->dst_key);
+    }
+  }
+
+  printf("==================================\r\n");
+}

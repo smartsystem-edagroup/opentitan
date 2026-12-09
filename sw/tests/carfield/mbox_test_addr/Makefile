@@ -1,0 +1,26 @@
+# Copyright lowRISC contributors.
+# Licensed under the Apache License, Version 2.0, see LICENSE for details.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Generate a baremetal application
+
+# Name of the program $(PROGRAM).c will be added as a source file
+PROGRAM = mbox_test_addr
+PROGRAM_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
+# Any extra source files to include in the build. Use the upper case .S
+# extension for assembly files
+
+utils_dir = $(PROGRAM_DIR)/inc/
+directories = drivers/inc drivers/src string_lib/inc string_lib/src 
+#EXTRA_SRCS = $(foreach d, $(directories), -I$(utils_dir)$d)
+
+OPENTITAN_ROOT := $(abspath $(PROGRAM_DIR)/../../../..)
+
+INCS += -I$(OPENTITAN_ROOT)
+
+EXTRA_SRCS += $(OPENTITAN_ROOT)/hw/top_earlgrey/sw/autogen/top_earlgrey.c \
+  $(OPENTITAN_ROOT)/sw/device/silicon_creator/rom/uart.c \
+  $(OPENTITAN_ROOT)/sw/device/silicon_creator/rom/string_lib.c 
+
+
+include ${PROGRAM_DIR}/../common/common.mk
